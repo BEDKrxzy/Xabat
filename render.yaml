@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: xabat
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: 0.5c-512mb
+    healthCheckPath: /
+    disk:
+      name: xabat-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: SECURE_CHANNEL_ID
+        sync: false
+      - key: MOD_LOG_CHANNEL_ID
+        sync: false
+      - key: MOD_ROLE_ID
+        sync: false
