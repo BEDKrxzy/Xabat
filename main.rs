@@ -1709,7 +1709,12 @@ pub fn effective_ai_config(db: &DbPool, base_cfg: &Config) -> Config {
         };
         if let Some(p) = get_val("ai_provider") {
             if !p.trim().is_empty() {
-                cfg.ai_provider = p.trim().to_lowercase();
+                let normalized = match p.trim().to_lowercase().as_str() {
+                    "nvidia_nim" | "nim" => "nvidia".to_string(),
+                    "grok" => "xai".to_string(),
+                    other => other.to_string(),
+                };
+                cfg.ai_provider = normalized;
                 cfg.ai_protocol = match cfg.ai_provider.as_str() {
                     "gemini" => "gemini".to_string(),
                     "anthropic" => "anthropic".to_string(),
@@ -1724,6 +1729,11 @@ pub fn effective_ai_config(db: &DbPool, base_cfg: &Config) -> Config {
         }
         if let Some(u) = get_val("ai_base_url") {
             cfg.ai_base_url = u.trim().trim_end_matches('/').to_string();
+        }
+        if let Some(k) = get_val("ai_api_key") {
+            if !k.trim().is_empty() {
+                cfg.ai_api_key = k.trim().to_string();
+            }
         }
     }
     cfg
@@ -2262,6 +2272,7 @@ struct BotState {
     scan_lock: Arc<TokioMutex<()>>,
     invite_cache: TokioMutex<HashMap<u64, HashMap<String, u64>>>,
     funnel_cooldowns: TokioMutex<HashMap<u64, f64>>,
+    ping_dedupe: TokioMutex<HashMap<u64, f64>>,
     playbook_guild_id: TokioMutex<u64>,
     initialized: AtomicBool,
 }
@@ -2283,6 +2294,62 @@ fn ai_alert_msg_id(comp: &ComponentInteraction) -> u64 {
         }
     }
     comp.message.id.get()
+}
+
+async fn resolve_authorized_guild(ctx: &Context, state: &BotState) -> u64 {
+    let current = *state.playbook_guild_id.lock().await;
+    if current != 0 {
+        return current;
+    }
+    if state.cfg.playbook_guild_id != 0 {
+        *state.playbook_guild_id.lock().await = state.cfg.playbook_guild_id;
+        return state.cfg.playbook_guild_id;
+    }
+    if !state.cfg.playbook_invite_code.is_empty() {
+        if let Ok(inv) = ctx.http.get_invite(&state.cfg.playbook_invite_code, false, false, None).await {
+            if let Some(g) = inv.guild {
+                *state.playbook_guild_id.lock().await = g.id.get();
+                tracing::info!("Authorized admin/playbook guild set to {} via invite.", g.id.get());
+                return g.id.get();
+            }
+        }
+    }
+    0
+}
+
+async fn is_authorized_admin(
+    ctx: &Context,
+    state: &BotState,
+    guild_id: Option<GuildId>,
+    user_id: UserId,
+    member: Option<&Member>,
+) -> bool {
+    let Some(gid) = guild_id else {
+        return false;
+    };
+    let authorized = resolve_authorized_guild(ctx, state).await;
+    if authorized == 0 || gid.get() != authorized {
+        return false;
+    }
+    let Some(m) = member else {
+        return false;
+    };
+    if m.permissions.map(|p| p.administrator()).unwrap_or(false) {
+        return true;
+    }
+    if let Ok(guild) = gid.to_partial_guild(&ctx.http).await {
+        if guild.owner_id == user_id {
+            return true;
+        }
+        for r_id in &m.roles {
+            if let Some(role) = guild.roles.get(r_id) {
+                if role.permissions.administrator() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 async fn is_moderator(ctx: &Context, state: &BotState, guild_id: Option<GuildId>, user_id: UserId, member: Option<&Member>) -> bool {
@@ -2479,7 +2546,7 @@ impl Handler {
                     .await;
             }
             "triage_playbook" => {
-                let allowed_gid = *self.state.playbook_guild_id.lock().await;
+                let allowed_gid = resolve_authorized_guild(ctx, &self.state).await;
                 if allowed_gid == 0 || cmd.guild_id.map(|g| g.get()) != Some(allowed_gid) {
                     respond_ephemeral(ctx, &cmd, "This incident playbook is restricted to the authorized safety server.").await;
                     return;
@@ -2521,6 +2588,20 @@ impl Handler {
             }
             "system" => {
                 let Some(sub) = cmd.data.options.first() else { return };
+                if sub.name != "issue"
+                    && !is_authorized_admin(ctx, &self.state, cmd.guild_id, cmd.user.id, cmd.member.as_deref()).await
+                {
+                    let invite = &self.state.cfg.playbook_invite_code;
+                    let where_hint = if invite.is_empty() {
+                        "the authorized Xabat server".to_string()
+                    } else {
+                        format!("the authorized Xabat server (https://discord.gg/{invite})")
+                    };
+                    respond_ephemeral(ctx, &cmd, &format!(
+                        "This command is restricted to administrators of {where_hint}."
+                    )).await;
+                    return;
+                }
                 match sub.name.as_str() {
                     "issue" => self.cmd_system_issue(ctx, &cmd, sub).await,
                     "vc_panel" => self.cmd_system_vc_panel(ctx, &cmd).await,
@@ -2607,19 +2688,25 @@ impl Handler {
     }
 
     async fn cmd_system_ai_config(&self, ctx: &Context, cmd: &CommandInteraction, sub: &CommandDataOption) {
-        if !is_moderator(ctx, &self.state, cmd.guild_id, cmd.user.id, cmd.member.as_deref()).await {
-            respond_ephemeral(ctx, cmd, "You do not have permission to configure the AI scanner.").await;
-            return;
-        }
         let mut provider: Option<String> = None;
         let mut model_id: Option<String> = None;
         let mut base_url: Option<String> = None;
+        let mut api_key: Option<String> = None;
+        let mut clear_api_key = false;
         if let CommandDataOptionValue::SubCommand(opts) = &sub.value {
             for o in opts {
                 match o.name.as_str() {
-                    "provider" => provider = o.value.as_str().map(|s| s.trim().to_lowercase()),
-                    "model_id" => model_id = o.value.as_str().map(|s| s.trim().to_string()),
+                    "provider" => {
+                        provider = o.value.as_str().map(|s| match s.trim().to_lowercase().as_str() {
+                            "nvidia_nim" | "nim" => "nvidia".to_string(),
+                            "grok" => "xai".to_string(),
+                            other => other.to_string(),
+                        }).filter(|s| !s.is_empty());
+                    }
+                    "model_id" => model_id = o.value.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
                     "base_url" => base_url = o.value.as_str().map(|s| s.trim().trim_end_matches('/').to_string()),
+                    "api_key" => api_key = o.value.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    "clear_api_key" => clear_api_key = o.value.as_bool().unwrap_or(false),
                     _ => {}
                 }
             }
@@ -2634,17 +2721,27 @@ impl Handler {
             if let Some(ref u) = base_url {
                 let _ = conn.execute("INSERT INTO bot_settings (key, value) VALUES ('ai_base_url', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![u]);
             }
+            if clear_api_key {
+                let _ = conn.execute("DELETE FROM bot_settings WHERE key='ai_api_key'", []);
+            }
+            if let Some(ref k) = api_key {
+                let _ = conn.execute("INSERT INTO bot_settings (key, value) VALUES ('ai_api_key', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![k]);
+            }
         }
         let eff = effective_ai_config(&self.state.db, &self.state.cfg);
         let url_disp = if eff.ai_base_url.is_empty() { "Default for provider" } else { eff.ai_base_url.as_str() };
         let model_disp = if eff.ai_model.is_empty() { "Not set (scanner paused)" } else { eff.ai_model.as_str() };
+        let key_disp = if eff.ai_api_key.is_empty() { "❌ Not set" } else { "✅ Configured (hidden)" };
         respond_ephemeral(
             ctx,
             cmd,
             &format!("**AI Scanner Config:**
 - Provider: `{}` (`{}` protocol)
 - Model ID: `{}`
-- Base URL: `{}`", eff.ai_provider, eff.ai_protocol, model_disp, url_disp),
+- Base URL: `{}`
+- API Key: {}
+
+_Note: runtime settings on the Render Free plan reset on restart/redeploy; set `AI_PROVIDER`, `AI_MODEL`, `AI_API_KEY`, and `AI_BASE_URL` in Render's Environment tab for persistence._", eff.ai_provider, eff.ai_protocol, model_disp, url_disp, key_disp),
         ).await;
     }
 
@@ -2717,6 +2814,7 @@ impl Handler {
         };
         let nude_status = if self.state.nude.is_available() { "✅ Loaded" } else { "⚠️ Down / Fail-Closed (image uploads disabled)" };
         let model_disp = if eff.ai_model.is_empty() { "Not set" } else { eff.ai_model.as_str() };
+        let key_disp = if eff.ai_api_key.is_empty() { "❌ Not set" } else { "✅ Configured" };
 
         let mut ai_test_line = String::new();
         if test_ai {
@@ -2738,7 +2836,7 @@ impl Handler {
             .field("NudeNet Scanner", nude_status, false)
             .field("AI Buffer", format!("{buf_cnt} / {} messages", eff.ai_scan_batch_size), true)
             .field("Open Cases", open_cnt.to_string(), true)
-            .field("AI Config", format!("Provider: `{}` | Model: `{model_disp}`{ai_test_line}", eff.ai_provider), false);
+            .field("AI Config", format!("Provider: `{}` | Model: `{model_disp}` | API Key: {key_disp}{ai_test_line}", eff.ai_provider), false);
 
         let _ = cmd.create_followup(&ctx.http, CreateInteractionResponseFollowup::new().embed(embed).ephemeral(true)).await;
     }
@@ -4779,15 +4877,8 @@ impl EventHandler for Handler {
                 }
             }
 
-            // Resolve playbook guild ID from invite if not explicitly configured
-            if *self.state.playbook_guild_id.lock().await == 0 && !self.state.cfg.playbook_invite_code.is_empty() {
-                if let Ok(inv) = ctx.http.get_invite(&self.state.cfg.playbook_invite_code, false, false, None).await {
-                    if let Some(g) = inv.guild {
-                        *self.state.playbook_guild_id.lock().await = g.id.get();
-                        tracing::info!("Playbook restricted to guild {} via invite.", g.id.get());
-                    }
-                }
-            }
+            // Resolve authorized admin/playbook guild from invite if not explicitly configured
+            let _ = resolve_authorized_guild(&ctx, &self.state).await;
 
             // Cache invites for all guilds
             for g in &ready.guilds {
@@ -4817,10 +4908,12 @@ impl EventHandler for Handler {
                     .add_option(CreateCommandOption::new(CommandOptionType::SubCommand, "vc_panel", "Post a persistent 'Report This VC' safety button."))
                     .add_option(CreateCommandOption::new(CommandOptionType::SubCommand, "invite_stats", "View tracked invite links and suspicious/new account joins."))
                     .add_option(
-                        CreateCommandOption::new(CommandOptionType::SubCommand, "ai_config", "View or set the BYOK AI provider, model ID, and custom base URL.")
+                        CreateCommandOption::new(CommandOptionType::SubCommand, "ai_config", "Admin: view or set the BYOK AI provider, model ID, API key, and base URL.")
                             .add_sub_option(CreateCommandOption::new(CommandOptionType::String, "model_id", "Exact model ID to use (e.g. meta/llama-3.3-70b-instruct)"))
                             .add_sub_option(CreateCommandOption::new(CommandOptionType::String, "provider", "Provider preset (openai, gemini, anthropic, nvidia, openrouter, groq, ollama, custom, etc.)"))
-                            .add_sub_option(CreateCommandOption::new(CommandOptionType::String, "base_url", "Optional custom API base URL")),
+                            .add_sub_option(CreateCommandOption::new(CommandOptionType::String, "base_url", "Optional custom API base URL"))
+                            .add_sub_option(CreateCommandOption::new(CommandOptionType::String, "api_key", "BYOK API key (stored server-side; never shown publicly)"))
+                            .add_sub_option(CreateCommandOption::new(CommandOptionType::Boolean, "clear_api_key", "Remove the stored API key (falls back to AI_API_KEY env)")),
                     )
                     .add_option(
                         CreateCommandOption::new(CommandOptionType::SubCommand, "health", "Check NudeNet, AI buffer, and system diagnostics.")
@@ -5081,6 +5174,16 @@ impl EventHandler for Handler {
             let bot_id = ctx.cache.current_user().id.get();
             let trimmed = msg.content.trim();
             if trimmed == format!("<@{bot_id}>") || trimmed == format!("<@!{bot_id}>") {
+                let now = now_epoch();
+                let msg_id = msg.id.get();
+                {
+                    let mut seen = self.state.ping_dedupe.lock().await;
+                    seen.retain(|_, t| now - *t < 60.0);
+                    if seen.contains_key(&msg_id) {
+                        return;
+                    }
+                    seen.insert(msg_id, now);
+                }
                 let _ = msg.reply(&ctx.http, "Hi! I am Xabat, I'm here to help you with reporting traumatic experiences. Kindly use `/report` or `/resources`!").await;
                 return;
             }
@@ -5376,6 +5479,7 @@ async fn main() {
         scan_lock: Arc::new(TokioMutex::new(())),
         invite_cache: TokioMutex::new(HashMap::new()),
         funnel_cooldowns: TokioMutex::new(HashMap::new()),
+        ping_dedupe: TokioMutex::new(HashMap::new()),
         playbook_guild_id: TokioMutex::new(playbook_gid),
         initialized: AtomicBool::new(false),
     });

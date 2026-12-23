@@ -77,8 +77,8 @@ from PyPI (review its AGPL-3.0 license before redistributing the image).
 | `REPLIES_CHANNEL_ID` | no | `0` | Replies channel |
 | `PRESERVE_CHANNEL_ID` | no | `0` | Preservation channel |
 | `QUARANTINE_ROLE_ID` | no | `0` | Auto-created/located if unset |
-| `PLAYBOOK_INVITE_CODE` | no | `AvFcUt43Ar` | Invite code shown in playbook |
-| `PLAYBOOK_GUILD_ID` | no | `0` | Playbook guild |
+| `PLAYBOOK_INVITE_CODE` | no | `AvFcUt43Ar` | Authorized server invite; used to resolve the admin/playbook guild |
+| `PLAYBOOK_GUILD_ID` | no | `0` | Explicit authorized admin/playbook guild ID (overrides invite lookup) |
 | `LOG_RETENTION_DAYS` | no | `30` | Cleanup retention |
 | `PORT` | no | `10000` | Health server port (Render sets this automatically) |
 | `DB_PATH` | no | `reports.db` (image: `/data/reports.db`) | SQLite database path |
@@ -97,6 +97,19 @@ from PyPI (review its AGPL-3.0 license before redistributing the image).
 | `AI_SCAN_CHANNEL_ID` | no | `0` | Scan output channel |
 | `AI_SCAN_IGNORED_CHANNELS` | no | empty | Comma-separated channel IDs |
 | `RUST_LOG` | no | `info` | Log filter |
+
+## Discord admin & AI configuration
+
+- Administrative `/system` subcommands (`ai_config`, `ocr_first`, `health`, `scan_now`,
+  `check_perms`, `vc_panel`, `invite_stats`) only run inside the authorized server resolved from
+  `PLAYBOOK_INVITE_CODE` (default `AvFcUt43Ar`) or `PLAYBOOK_GUILD_ID`, and only for members with
+  the **Administrator** permission (or the server owner). `/system issue` stays available to users
+  for bug reports.
+- Configure the BYOK AI model at runtime with:
+  `/system ai_config provider:<preset> model_id:<id> base_url:<optional> api_key:<secret>`
+  Use `clear_api_key:true` to remove the stored key. The response never echoes the key.
+- Runtime settings are stored in SQLite and reset on Free-plan restarts/redeploys. For persistence,
+  set `AI_PROVIDER`, `AI_MODEL`, `AI_API_KEY`, and `AI_BASE_URL` in Render's **Environment** tab.
 
 ## Notes
 
