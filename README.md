@@ -2,14 +2,15 @@
 
 Rust single-file bot (`main.rs`), packaged for Render. The original Python implementation is preserved in [`main.py`](./main.py), [`requirements.txt`](./requirements.txt), and [`README.python.md`](./README.python.md).
 
-Single-file Rust Discord bot (`main.rs`). This repository is packaged to build and run on
-[Render](https://render.com) as a Docker web service with a persistent disk, health check, ONNX
-Runtime, and the NudeNet 320n model already wired in.
+This repository is packaged to build and run on [Render](https://render.com) as a Docker web
+service with a health check, ONNX Runtime, and the NudeNet `320n` model already wired in. The
+default Blueprint uses Render's Free plan, so pair it with a free uptime monitor to keep it from
+spinning down (see [Keeping the Free instance awake](#keeping-the-free-instance-awake)).
 
 ## Deploy on Render
 
-1. Create a new GitHub repository and upload/push the contents of this folder (the files must be at
-   the repository root, not inside an extra subfolder).
+1. Push this repository to GitHub (files must be at the repository root, not inside an extra
+   subfolder).
 2. In the Render Dashboard, click **New → Blueprint** and connect the repository.
    Render reads `render.yaml` and creates the `xabat` web service.
 3. Enter values for the required environment variables when prompted:
@@ -22,15 +23,35 @@ Runtime, and the NudeNet 320n model already wired in.
 
 `render.yaml` configures:
 - Docker runtime built from `./Dockerfile`
-- Paid `0.5c-512mb` instance (always on; a Free web service spins down after 15 minutes without
-  inbound traffic, which takes the Discord gateway offline, and Free services cannot attach disks)
-- Persistent disk `xabat-data` mounted at `/data` (SQLite database at `/data/reports.db`)
+- Free web service plan (spins down after 15 minutes without inbound HTTP traffic)
 - Health check at `/` (the bot serves `HTTP 200` on `0.0.0.0:$PORT`)
 
-If you prefer to create the service manually instead of using the Blueprint: choose **Web Service**,
-runtime **Docker**, health check path `/`, add a disk mounted at `/data`, and set the four required
-environment variables above. `DB_PATH`, `NUDENET_MODEL_PATH`, `ORT_DYLIB_PATH`, and `PORT` are
-already set in the Docker image; Render overrides `PORT` automatically.
+### Keeping the Free instance awake
+
+A Free web service spins down after 15 minutes without inbound HTTP traffic; the Discord gateway
+is outbound, so it does not count. Point a free uptime monitor (for example
+[UptimeRobot](https://uptimerobot.com), which checks every 5 minutes on its free plan) at
+`https://<your-service>.onrender.com/`. The endpoint returns `200` with `Xabat Bot is active!`.
+
+A 5-minute interval is safer than 15 minutes and keeps the service within Render's monthly free
+instance-hour allowance. The first request after a spin-down can take about a minute while Render
+starts the container again.
+
+> **Free plan data caveat:** Free services cannot attach a persistent disk. On the Free plan the
+> SQLite database (`/data/reports.db`) is ephemeral and is lost on redeploy, restart, or spin-down.
+> For production use, upgrade to a paid instance (for example `0.5c-512mb`) and add a disk mounted
+> at `/data` in the Render Dashboard or in `render.yaml`:
+>
+> ```yaml
+> plan: 0.5c-512mb
+> disk:
+>   name: xabat-data
+>   mountPath: /data
+>   sizeGB: 1
+> ```
+
+`DB_PATH`, `NUDENET_MODEL_PATH`, `ORT_DYLIB_PATH`, and `PORT` are already set in the Docker image;
+Render overrides `PORT` automatically.
 
 ### What the Docker image contains
 
@@ -79,11 +100,11 @@ from PyPI (review its AGPL-3.0 license before redistributing the image).
 
 ## Notes
 
-- Reports, evidence metadata, audit logs, and settings live in SQLite at `DB_PATH`. The
-  `render.yaml` disk mounted at `/data` is required to keep them across deploys/restarts.
-- Use a paid Render instance. Free web services spin down on idle and cannot attach a persistent
-  disk. If you outgrow 512 MB RAM, change the plan (for example to `1c-2g`) in the Render
-  Dashboard or in `render.yaml`.
+- Reports, evidence metadata, audit logs, and settings live in SQLite at `DB_PATH`. On the Free
+  plan `/data/reports.db` is ephemeral (see the data caveat above); add the `/data` disk on a paid
+  plan to keep them across deploys/restarts.
+- If you outgrow 512 MB RAM on a paid instance, change the plan (for example to `1c-2g`) in the
+  Render Dashboard or in `render.yaml`.
 - Render builds from a Git repository (or a Docker image); it does not accept a zip upload
   directly. Unzip this archive into a repository and push it first.
 - Enable the required privileged Gateway intents (Message Content, Server Members, etc.) for the

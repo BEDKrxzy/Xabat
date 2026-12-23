@@ -3,12 +3,8 @@ services:
     name: xabat
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: 0.5c-512mb
+    plan: free
     healthCheckPath: /
-    disk:
-      name: xabat-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: BOT_TOKEN
         sync: false
